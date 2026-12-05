@@ -8,7 +8,7 @@
 // the midstate after the first block, computed once per verification.
 // Verify<0> hashes one at a time with Bitcoin Core's CSHA256 (whichever
 // implementation SHA256AutoDetect selected); Verify<N> hashes the chains of
-// each WOTS signature and the FORS trees in N lanes of plain C (a lane that
+// each WOTS signature and the FORS trees in N SIMD lanes (a lane that
 // finishes its chain takes the next chain of the same signature), and
 // everything else one at a time with CSHA256.
 //
@@ -155,7 +155,7 @@ struct Thash {
 };
 
 // ---------------------------------------------------------------------------
-// Lanes: SHA-256 compressions of N independent tweakable hashes, plain C.
+// Lanes: SHA-256 compressions of N independent tweakable hashes.
 // ---------------------------------------------------------------------------
 
 const uint32_t K256[64] = {
@@ -170,34 +170,78 @@ const uint32_t K256[64] = {
 const uint32_t IV[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
 
-inline uint32_t Ror(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+template <int N> struct LaneVec;
+template <> struct LaneVec<1> { using Type = uint32_t; };
+template <> struct LaneVec<4> { using Type = uint32_t __attribute__((vector_size(16))); };
+#if defined(__AVX2__)
+template <> struct LaneVec<8> { using Type = uint32_t __attribute__((vector_size(32))); };
+#endif
 
 template <int N>
 void Compress(uint32_t state[8][N], const uint32_t block[16][N])
 {
-    uint32_t w[64][N];
-    for (int t = 0; t < 16; ++t)
-        for (int l = 0; l < N; ++l) w[t][l] = block[t][l];
-    for (int t = 16; t < 64; ++t)
-        for (int l = 0; l < N; ++l) {
-            const uint32_t s0 = Ror(w[t - 15][l], 7) ^ Ror(w[t - 15][l], 18) ^ (w[t - 15][l] >> 3);
-            const uint32_t s1 = Ror(w[t - 2][l], 17) ^ Ror(w[t - 2][l], 19) ^ (w[t - 2][l] >> 10);
-            w[t][l] = w[t - 16][l] + s0 + w[t - 7][l] + s1;
+#if !defined(__AVX2__)
+    if constexpr (N == 8) {
+        // Without 256-bit SIMD registers, split 8 lanes into two 4-lane passes
+        // to avoid spilling 128-bit vector registers.
+        for (int off = 0; off < 8; off += 4) {
+            uint32_t st4[8][4], blk4[16][4];
+            for (int i = 0; i < 8; ++i) std::memcpy(st4[i], state[i] + off, 16);
+            for (int t = 0; t < 16; ++t) std::memcpy(blk4[t], block[t] + off, 16);
+            Compress<4>(st4, blk4);
+            for (int i = 0; i < 8; ++i) std::memcpy(state[i] + off, st4[i], 16);
         }
-    uint32_t v[8][N];
-    for (int i = 0; i < 8; ++i)
-        for (int l = 0; l < N; ++l) v[i][l] = state[i][l];
-    for (int t = 0; t < 64; ++t)
-        for (int l = 0; l < N; ++l) {
-            const uint32_t a = v[0][l], b = v[1][l], c = v[2][l], d = v[3][l];
-            const uint32_t e = v[4][l], f = v[5][l], g = v[6][l], h = v[7][l];
-            const uint32_t t1 = h + (Ror(e, 6) ^ Ror(e, 11) ^ Ror(e, 25)) + ((e & f) ^ (~e & g)) + K256[t] + w[t][l];
-            const uint32_t t2 = (Ror(a, 2) ^ Ror(a, 13) ^ Ror(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
-            v[7][l] = g; v[6][l] = f; v[5][l] = e; v[4][l] = d + t1;
-            v[3][l] = c; v[2][l] = b; v[1][l] = a; v[0][l] = t1 + t2;
+        return;
+    } else
+#endif
+    {
+        using V = typename LaneVec<N>::Type;
+        static_assert(sizeof(V) == 4 * N);
+#define VROR(X, S) (((X) >> (S)) | ((X) << (32 - (S))))
+        V w[64];
+        for (int t = 0; t < 16; ++t) std::memcpy(&w[t], block[t], sizeof(V));
+        for (int t = 16; t < 64; ++t) {
+            const V x15 = w[t - 15], x2 = w[t - 2];
+            const V s0 = VROR(x15, 7) ^ VROR(x15, 18) ^ (x15 >> 3);
+            const V s1 = VROR(x2, 17) ^ VROR(x2, 19) ^ (x2 >> 10);
+            w[t] = w[t - 16] + s0 + w[t - 7] + s1;
         }
-    for (int i = 0; i < 8; ++i)
-        for (int l = 0; l < N; ++l) state[i][l] += v[i][l];
+        V a, b, c, d, e, f, g, h;
+        std::memcpy(&a, state[0], sizeof(V)); std::memcpy(&b, state[1], sizeof(V));
+        std::memcpy(&c, state[2], sizeof(V)); std::memcpy(&d, state[3], sizeof(V));
+        std::memcpy(&e, state[4], sizeof(V)); std::memcpy(&f, state[5], sizeof(V));
+        std::memcpy(&g, state[6], sizeof(V)); std::memcpy(&h, state[7], sizeof(V));
+#define VRND(A, B, C, D, E, F, G, H, T) do { \
+    const V _s1 = VROR(E, 6) ^ VROR(E, 11) ^ VROR(E, 25); \
+    const V _ch = G ^ (E & (F ^ G)); \
+    const V _t1 = H + _s1 + _ch + K256[T] + w[T]; \
+    const V _s0 = VROR(A, 2) ^ VROR(A, 13) ^ VROR(A, 22); \
+    const V _maj = (A & B) | (C & (A | B)); \
+    D += _t1; \
+    H = _t1 + _s0 + _maj; \
+} while (0)
+        for (int t = 0; t < 64; t += 8) {
+            VRND(a, b, c, d, e, f, g, h, t + 0);
+            VRND(h, a, b, c, d, e, f, g, t + 1);
+            VRND(g, h, a, b, c, d, e, f, t + 2);
+            VRND(f, g, h, a, b, c, d, e, t + 3);
+            VRND(e, f, g, h, a, b, c, d, t + 4);
+            VRND(d, e, f, g, h, a, b, c, t + 5);
+            VRND(c, d, e, f, g, h, a, b, t + 6);
+            VRND(b, c, d, e, f, g, h, a, t + 7);
+        }
+#undef VRND
+#undef VROR
+        V s0, s1, s2, s3, s4, s5, s6, s7;
+        std::memcpy(&s0, state[0], sizeof(V)); s0 += a; std::memcpy(state[0], &s0, sizeof(V));
+        std::memcpy(&s1, state[1], sizeof(V)); s1 += b; std::memcpy(state[1], &s1, sizeof(V));
+        std::memcpy(&s2, state[2], sizeof(V)); s2 += c; std::memcpy(state[2], &s2, sizeof(V));
+        std::memcpy(&s3, state[3], sizeof(V)); s3 += d; std::memcpy(state[3], &s3, sizeof(V));
+        std::memcpy(&s4, state[4], sizeof(V)); s4 += e; std::memcpy(state[4], &s4, sizeof(V));
+        std::memcpy(&s5, state[5], sizeof(V)); s5 += f; std::memcpy(state[5], &s5, sizeof(V));
+        std::memcpy(&s6, state[6], sizeof(V)); s6 += g; std::memcpy(state[6], &s6, sizeof(V));
+        std::memcpy(&s7, state[7], sizeof(V)); s7 += h; std::memcpy(state[7], &s7, sizeof(V));
+    }
 }
 
 // The 22-byte address as message words: words 0-2 are the same in every lane
@@ -219,6 +263,8 @@ struct LaneAdrs {
         w4[l] = word2 << 16 | word3 >> 16;
         a5[l] = word3 << 16;
     }
+    // Safe because TW_BITS, C_BITS <= 8 keeps word3 (chain step) below 256.
+    void IncWord3Low(int l) { a5[l] += 0x10000u; }
 };
 
 // N tweakable hashes of one 16-byte value (F) or two (H). Values are four
@@ -270,20 +316,31 @@ void Chains(const Thash& th, uint8_t height, uint64_t index, uint8_t type, uint3
             if (int(digits[i]) == w - 1) std::memcpy(tips + 16 * i, sig + 16 * i, 16);
             else order[count++] = i;
         }
-        std::stable_sort(order, order + count, [&](int x, int y) { return digits[x] < digits[y]; });  // longest first
-        LaneAdrs<N> ad(Adrs(height, index, type, word1));
+        // Stable insertion sort (longest chains first), without heap allocation.
+        for (int i = 1; i < count; ++i) {
+            const int key = order[i];
+            const uint32_t kd = digits[key];
+            int j = i - 1;
+            while (j >= 0 && digits[order[j]] > kd) {
+                order[j + 1] = order[j];
+                --j;
+            }
+            order[j + 1] = key;
+        }
+        const Adrs base_adrs(height, index, type, word1);
+        LaneAdrs<N> ad(base_adrs);
         uint32_t v[4][N] = {}, left[N] = {}, cur[N] = {}, step[N] = {};
         constexpr uint32_t idle = UINT32_MAX;
-        int next = 0;
+        int next = 0, active = 0;
         auto load = [&](int l) {
             if (next == count) {
-                // An idle lane keeps hashing a fixed input; its outputs are discarded.
                 left[l] = idle;
                 cur[l] = step[l] = 0;
                 ad.Set(l, 0, 0);
                 return;
             }
             const int i = order[next++];
+            ++active;
             cur[l] = i;
             step[l] = digits[i];
             left[l] = w - 1 - digits[i];
@@ -292,8 +349,70 @@ void Chains(const Thash& th, uint8_t height, uint64_t index, uint8_t type, uint3
             ToWords(sig + 16 * i, x);
             for (int k = 0; k < 4; ++k) v[k][l] = x[k];
         };
+        auto finish_one = [&](uint32_t c, uint32_t st, uint32_t rem, const uint32_t words[4]) {
+            uint8_t node[16];
+            ToBytes(words, node);
+            for (uint32_t s = 0; s < rem; ++s)
+                th(Adrs(height, index, type, word1, c, st + s), node, 16, node);
+            std::memcpy(tips + 16 * c, node, 16);
+        };
         for (int l = 0; l < N; ++l) load(l);
-        while (true) {
+        while (active > 0) {
+            if (next == count && active == 1) {
+                for (int l = 0; l < N; ++l) {
+                    if (left[l] == idle) continue;
+                    const uint32_t x[4] = {v[0][l], v[1][l], v[2][l], v[3][l]};
+                    finish_one(cur[l], step[l], left[l], x);
+                    return;
+                }
+            }
+            if constexpr (N == 8) {
+                if (next == count && active <= 4) {
+                    LaneAdrs<4> ad4(base_adrs);
+                    uint32_t v4[4][4] = {}, left4[4] = {idle, idle, idle, idle}, cur4[4] = {}, step4[4] = {};
+                    int dst = 0;
+                    for (int l = 0; l < N; ++l) {
+                        if (left[l] == idle) continue;
+                        cur4[dst] = cur[l];
+                        step4[dst] = step[l];
+                        left4[dst] = left[l];
+                        ad4.Set(dst, cur[l], step[l]);
+                        for (int k = 0; k < 4; ++k) v4[k][dst] = v[k][l];
+                        ++dst;
+                    }
+                    for (int l = dst; l < 4; ++l) ad4.Set(l, 0, 0);
+                    while (active > 1) {
+                        const uint32_t r = *std::min_element(left4, left4 + 4);
+                        for (uint32_t s = 0; s < r; ++s) {
+                            LaneHash<4, 4>(th.midw, ad4, v4, v4);
+                            for (int l = 0; l < 4; ++l) {
+                                if (left4[l] == idle) continue;
+                                ++step4[l];
+                                ad4.IncWord3Low(l);
+                            }
+                        }
+                        for (int l = 0; l < 4; ++l) {
+                            if (left4[l] == idle) continue;
+                            left4[l] -= r;
+                            if (left4[l] == 0) {
+                                const uint32_t x[4] = {v4[0][l], v4[1][l], v4[2][l], v4[3][l]};
+                                ToBytes(x, tips + 16 * cur4[l]);
+                                left4[l] = idle;
+                                --active;
+                            }
+                        }
+                    }
+                    if (active == 1) {
+                        for (int l = 0; l < 4; ++l) {
+                            if (left4[l] == idle) continue;
+                            const uint32_t x[4] = {v4[0][l], v4[1][l], v4[2][l], v4[3][l]};
+                            finish_one(cur4[l], step4[l], left4[l], x);
+                            break;
+                        }
+                    }
+                    return;
+                }
+            }
             const uint32_t r = *std::min_element(left, left + N);
             if (r == idle) break;
             for (uint32_t s = 0; s < r; ++s) {
@@ -301,7 +420,7 @@ void Chains(const Thash& th, uint8_t height, uint64_t index, uint8_t type, uint3
                 for (int l = 0; l < N; ++l) {
                     if (left[l] == idle) continue;
                     ++step[l];
-                    ad.Set(l, cur[l], step[l]);
+                    ad.IncWord3Low(l);
                 }
             }
             for (int l = 0; l < N; ++l) {
@@ -311,6 +430,7 @@ void Chains(const Thash& th, uint8_t height, uint64_t index, uint8_t type, uint3
                     uint32_t x[4];
                     for (int k = 0; k < 4; ++k) x[k] = v[k][l];
                     ToBytes(x, tips + 16 * cur[l]);
+                    --active;
                     load(l);
                 }
             }
@@ -356,11 +476,10 @@ void Fors(const Thash& th, const uint8_t* sig, const uint8_t* digest, uint64_t t
             std::memcpy(roots + 16 * i, node, 16);
         }
     } else {
-        constexpr int N = Lanes;
-        LaneAdrs<N> ad(Adrs(0, tree, SL_FORS_TREE, keypair));
-        for (int g = 0; g < K; g += N) {
-            uint32_t node[4][N], pair[8][N], ti[N];
-            for (int l = 0; l < N; ++l) {
+        auto run_group = [&]<int W>(int g) {
+            LaneAdrs<W> ad(Adrs(0, tree, SL_FORS_TREE, keypair));
+            uint32_t node[4][W], pair[8][W], ti[W];
+            for (int l = 0; l < W; ++l) {
                 const int i = std::min(g + l, K - 1);  // idle lanes repeat the last tree
                 ti[l] = uint32_t(i) << A | idx[i];
                 ad.Set(l, 0, ti[l]);
@@ -368,9 +487,9 @@ void Fors(const Thash& th, const uint8_t* sig, const uint8_t* digest, uint64_t t
                 ToWords(sig + i * 16 * (A + 1), x);
                 for (int k = 0; k < 4; ++k) node[k][l] = x[k];
             }
-            LaneHash<N, 4>(th.midw, ad, node, node);
+            LaneHash<W, 4>(th.midw, ad, node, node);
             for (int j = 0; j < A; ++j) {
-                for (int l = 0; l < N; ++l) {
+                for (int l = 0; l < W; ++l) {
                     const int i = std::min(g + l, K - 1);
                     uint32_t sib[4];
                     ToWords(sig + i * 16 * (A + 1) + 16 * (j + 1), sib);
@@ -381,26 +500,36 @@ void Fors(const Thash& th, const uint8_t* sig, const uint8_t* digest, uint64_t t
                     }
                     ad.Set(l, j + 1, ti[l] >> (j + 1));
                 }
-                LaneHash<N, 8>(th.midw, ad, pair, node);
+                LaneHash<W, 8>(th.midw, ad, pair, node);
             }
-            for (int l = 0; l < N && g + l < K; ++l) {
+            for (int l = 0; l < W && g + l < K; ++l) {
                 uint32_t x[4];
                 for (int k = 0; k < 4; ++k) x[k] = node[k][l];
                 ToBytes(x, roots + 16 * (g + l));
             }
+        };
+        int g = 0;
+        for (; g + Lanes <= K; g += Lanes) run_group.template operator()<Lanes>(g);
+        if constexpr (Lanes == 8) {
+            if (K - g > 4) { run_group.template operator()<8>(g); g = K; }
+            else if (K - g >= 2) { run_group.template operator()<4>(g); g = K; }
+        } else if (K - g >= 2) {
+            run_group.template operator()<4>(g);
+            g = K;
+        }
+        for (; g < K; ++g) {
+            const uint8_t* s = sig + g * 16 * (A + 1);
+            const uint32_t ti = uint32_t(g) << A | idx[g];
+            uint8_t node[16];
+            th(Adrs(0, tree, SL_FORS_TREE, keypair, 0, ti), s, 16, node);
+            MerklePath(th, node, ti, s + 16, A, [&](int j) {
+                return Adrs(0, tree, SL_FORS_TREE, keypair, j + 1, ti >> (j + 1));
+            });
+            std::memcpy(roots + 16 * g, node, 16);
         }
     }
     th(Adrs(0, tree, SL_FORS_ROOTS, keypair), roots, sizeof(roots), out);
 }
-
-void Sha256(const std::vector<const std::vector<uint8_t>*>& parts, uint8_t out[32])
-{
-    CSHA256 h;
-    for (const auto* p : parts) h.Write(p->data(), p->size());
-    h.Finalize(out);
-}
-
-std::vector<uint8_t> Bytes(const uint8_t* p, size_t n) { return std::vector<uint8_t>(p, p + n); }
 
 // The pk_seed midstate; as words too only if the lanes need them.
 Thash MakeThash(const uint8_t pk_seed[16], bool words)
@@ -424,24 +553,23 @@ bool Verify(const std::vector<uint8_t>& message, const std::vector<uint8_t>& sig
             const std::vector<uint8_t>& ctx, const std::vector<uint8_t>& pk)
 {
     if (pk.size() != 48 || sig.empty() || ctx.size() > 255) return false;
-    const std::vector<uint8_t> pk_seed = Bytes(pk.data(), 16), sl_root = Bytes(pk.data() + 16, 16),
-                               sf_root = Bytes(pk.data() + 32, 16);
-    const Thash th = MakeThash(pk_seed.data(), Lanes != 0);
+    const uint8_t* pk_seed = pk.data();
+    const uint8_t* sl_root = pk.data() + 16;
+    const uint8_t* sf_root = pk.data() + 32;
+    const Thash th = MakeThash(pk_seed, Lanes != 0);
     const int indicator = sig[0];
+    const uint8_t hdr[2] = {0, uint8_t(ctx.size())};
 
     if (indicator == FXMSS_HEIGHT) {
         // slh_dsa_verify(sf_root + message, signature[1:], ctx, pk_seed, sl_root).
         if (sig.size() != size_t(SL_SIG)) return false;
-        std::vector<uint8_t> cmsg = {0, uint8_t(ctx.size())};
-        cmsg.insert(cmsg.end(), ctx.begin(), ctx.end());
-        cmsg.insert(cmsg.end(), sf_root.begin(), sf_root.end());
-        cmsg.insert(cmsg.end(), message.begin(), message.end());
         const uint8_t* s = sig.data() + 1;
-        const std::vector<uint8_t> R = Bytes(s, 16), zeros4(4, 0);
+        const uint8_t zeros4[4] = {};
         uint8_t inner[32], digest[32];
-        Sha256({&R, &pk_seed, &sl_root, &cmsg}, inner);
-        const std::vector<uint8_t> innerv = Bytes(inner, 32);
-        Sha256({&R, &pk_seed, &innerv, &zeros4}, digest);
+        CSHA256().Write(s, 16).Write(pk_seed, 16).Write(sl_root, 16).Write(hdr, 2)
+                 .Write(ctx.data(), ctx.size()).Write(sf_root, 16)
+                 .Write(message.data(), message.size()).Finalize(inner);
+        CSHA256().Write(s, 16).Write(pk_seed, 16).Write(inner, 32).Write(zeros4, 4).Finalize(digest);
         uint64_t tree = GetBE(digest + FORS_DIGEST, TREE_INDEX_BYTES);
         if (TREE_BITS < 64) tree &= (uint64_t{1} << TREE_BITS) - 1;
         uint32_t leaf = GetBE(digest + FORS_DIGEST + TREE_INDEX_BYTES, LEAF_INDEX_BYTES) & ((1u << HP) - 1);
@@ -465,7 +593,7 @@ bool Verify(const std::vector<uint8_t>& message, const std::vector<uint8_t>& sig
             leaf = tree & ((1u << HP) - 1);
             tree >>= HP;
         }
-        return std::memcmp(node, sl_root.data(), 16) == 0;
+        return std::memcmp(node, sl_root, 16) == 0;
     }
 
     // Stateful path.
@@ -477,18 +605,15 @@ bool Verify(const std::vector<uint8_t>& message, const std::vector<uint8_t>& sig
     const uint8_t* fx = sig.data() + 17 + index_bytes;
     if (sig.size() - 17 - index_bytes != size_t(2 + 16 * C_LEN + 16 * depth)) return false;
 
-    std::vector<uint8_t> bound = {0, uint8_t(ctx.size())};
-    bound.insert(bound.end(), ctx.begin(), ctx.end());
-    bound.insert(bound.end(), sl_root.begin(), sl_root.end());
-    bound.insert(bound.end(), message.begin(), message.end());
-    std::vector<uint8_t> leafb(9);
+    uint8_t leafb[9];
     leafb[0] = leaf_height;
     for (int i = 0; i < 8; ++i) leafb[1 + i] = leaf_index >> (56 - 8 * i);
-    const std::vector<uint8_t> R = Bytes(sig.data() + 1, 16);
+    const uint8_t* R = sig.data() + 1;
     uint8_t inner[32], digest[32];
-    Sha256({&R, &pk_seed, &sf_root, &leafb, &bound}, inner);
-    const std::vector<uint8_t> innerv = Bytes(inner, 32);
-    Sha256({&R, &pk_seed, &innerv, &leafb}, digest);
+    CSHA256().Write(R, 16).Write(pk_seed, 16).Write(sf_root, 16).Write(leafb, 9)
+             .Write(hdr, 2).Write(ctx.data(), ctx.size()).Write(sl_root, 16)
+             .Write(message.data(), message.size()).Finalize(inner);
+    CSHA256().Write(R, 16).Write(pk_seed, 16).Write(inner, 32).Write(leafb, 9).Finalize(digest);
 
     // wots_c_map_digest: H_grind hashes the leading 10 bytes of the address.
     uint8_t gin[10 + 32 + 4 + 2] = {}, hashed[32];
@@ -510,7 +635,7 @@ bool Verify(const std::vector<uint8_t>& message, const std::vector<uint8_t>& sig
     MerklePath(th, node, leaf_index, fx + 2 + 16 * C_LEN, depth, [&](int k) {
         return Adrs(leaf_height + k + 1, k + 1 < 64 ? leaf_index >> (k + 1) : 0, SF_FXMSS_TREE);
     });
-    return std::memcmp(node, sf_root.data(), 16) == 0;
+    return std::memcmp(node, sf_root, 16) == 0;
 }
 
 // ---------------------------------------------------------------------------
